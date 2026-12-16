@@ -1,3 +1,4 @@
+
 /* Tibet Music: theme + background toggles, branding cleanup, ocean waves */
 (function () {
   var root = document.documentElement;
@@ -130,4 +131,135 @@
   }
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
   else init();
+})();
+
+/* Tibet Music search resilience (plan B) */
+(function () {
+  var TM_SOURCES = [
+    { key: 'netease', label: '网易云', host: 'api.qijieya.cn', timeout: 4000, retry: false,
+      isSearch: function (u) { return u.searchParams.get('type') === 'search'; },
+      empty: '[]',
+      count: function (j) { return Array.isArray(j) ? j.length : 0; } },
+    { key: 'qq', label: 'QQ', host: 'tang.api.s01s.cn', timeout: 4000, retry: false,
+      isSearch: function (u) { return !u.searchParams.get('mid'); },
+      empty: '[]',
+      count: function (j) { return Array.isArray(j) ? j.length : (j && Array.isArray(j.data) ? j.data.length : 0); } },
+    { key: 'kuwo', label: '酷我', host: 'oiapi.net', timeout: 7000, retry: true,
+      isSearch: function (u) { return !u.searchParams.get('n'); },
+      empty: '{"code":0,"data":{"items":[]}}',
+      count: function (j) { return j && j.data && Array.isArray(j.data.items) ? j.data.items.length : 0; } },
+    { key: 'joox', label: 'JOOX', host: 'apicx.asia', timeout: 7000, retry: true,
+      isSearch: function (u) { return !u.searchParams.get('n'); },
+      empty: '{"code":0,"data":{"songs":[]}}',
+      count: function (j) { return j && j.data && Array.isArray(j.data.songs) ? j.data.songs.length : 0; } }
+  ];
+  var tmStatus = {};
+  function tmRenderStatus() {
+    var el = document.getElementById('tm-source-status');
+    if (!el) return;
+    var parts = TM_SOURCES.filter(function (s) { return tmStatus[s.key]; }).map(function (s) {
+      var st = tmStatus[s.key];
+      return s.label + (st === 'pending' ? '…' : st === 'fail' ? '✕' : '✓' + st);
+    });
+    el.textContent = parts.length ? parts.join(' · ') : '';
+    el.style.display = parts.length ? '' : 'none';
+  }
+  function tmNormalizeKw(s) {
+    return (s || '').replace(/[\s\u3000]+/g, ' ').trim();
+  }
+  function tmAttempt(origFetch, url, init, ms) {
+    return new Promise(function (resolve, reject) {
+      var ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      var timedOut = false;
+      var timer = setTimeout(function () {
+        timedOut = true;
+        if (ctrl) ctrl.abort();
+        var e = new Error('timeout'); e.tmTimeout = true; reject(e);
+      }, ms);
+      var opts = {};
+      if (init) { for (var k in init) opts[k] = init[k]; }
+      if (ctrl && !opts.signal) opts.signal = ctrl.signal;
+      origFetch(url, opts).then(function (res) {
+        clearTimeout(timer); if (!timedOut) resolve(res);
+      }, function (err) {
+        clearTimeout(timer); if (!timedOut) reject(err);
+      });
+    });
+  }
+  function setupSearchFix() {
+    if (!window.fetch || window.__tmFetchPatched) return;
+    window.__tmFetchPatched = true;
+    var origFetch = window.fetch.bind(window);
+    window.fetch = function (input, init) {
+      var urlStr = typeof input === 'string' ? input : (input && input.url) || '';
+      var src = null, u = null;
+      try { u = new URL(urlStr, location.href); } catch (e) {}
+      if (u) {
+        for (var i = 0; i < TM_SOURCES.length; i++) {
+          if (u.hostname === TM_SOURCES[i].host) { src = TM_SOURCES[i]; break; }
+        }
+      }
+      if (!src) return origFetch(input, init);
+      var search = src.isSearch(u);
+      if (search) {
+        ['msg', 'id'].forEach(function (p) {
+          var v = u.searchParams.get(p);
+          if (v && /[^\d]/.test(v)) u.searchParams.set(p, tmNormalizeKw(v));
+        });
+        tmStatus[src.key] = 'pending'; tmRenderStatus();
+      }
+      var finalUrl = u.toString();
+      function run(attempt) {
+        return tmAttempt(origFetch, finalUrl, init, src.timeout).then(function (res) {
+          if (!res.ok) {
+            var e = new Error('http ' + res.status); e.tmHttp = res.status; throw e;
+          }
+          return res;
+        }).catch(function (err) {
+          var canRetry = src.retry && attempt === 0 && !err.tmTimeout &&
+            !(init && init.signal && init.signal.aborted);
+          if (canRetry) {
+            return new Promise(function (r) { setTimeout(r, 400); }).then(function () { return run(1); });
+          }
+          throw err;
+        });
+      }
+      return run(0).then(function (res) {
+        if (search) {
+          try {
+            res.clone().json().then(function (j) {
+              tmStatus[src.key] = src.count(j); tmRenderStatus();
+            }, function () { tmStatus[src.key] = 'fail'; tmRenderStatus(); });
+          } catch (e) { tmStatus[src.key] = 'fail'; tmRenderStatus(); }
+        }
+        return res;
+      }, function (err) {
+        if (search) {
+          tmStatus[src.key] = 'fail'; tmRenderStatus();
+          return new Response(src.empty, { status: 200, headers: { 'content-type': 'application/json' } });
+        }
+        throw err;
+      });
+    };
+    var stats = document.querySelector('.search-stats');
+    if (stats && !document.getElementById('tm-source-status')) {
+      var div = document.createElement('div');
+      div.id = 'tm-source-status';
+      div.style.cssText = 'font-size:12px;opacity:.75;margin-top:4px;display:none;';
+      stats.parentNode.insertBefore(div, stats.nextSibling);
+    }
+    function normalizeInput() {
+      var inp = document.getElementById('search-input');
+      if (inp) inp.value = tmNormalizeKw(inp.value);
+      tmStatus = {}; tmRenderStatus();
+    }
+    document.addEventListener('click', function (e) {
+      if (e.target && e.target.closest && e.target.closest('#search-btn')) normalizeInput();
+    }, true);
+    document.addEventListener('keydown', function (e) {
+      if (e.key === 'Enter' && e.target && e.target.id === 'search-input') normalizeInput();
+    }, true);
+  }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', setupSearchFix);
+  else setupSearchFix();
 })();
