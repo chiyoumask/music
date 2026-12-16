@@ -157,7 +157,7 @@
   function tmRenderStatus() {
     var el = document.getElementById('tm-source-status');
     if (!el) return;
-    var parts = TM_SOURCES.filter(function (s) { return tmStatus[s.key]; }).map(function (s) {
+    var parts = TM_SOURCES.filter(function (s) { return tmStatus[s.key] !== undefined; }).map(function (s) {
       var st = tmStatus[s.key];
       return s.label + (st === 'pending' ? '…' : st === 'fail' ? '✕' : '✓' + st);
     });
